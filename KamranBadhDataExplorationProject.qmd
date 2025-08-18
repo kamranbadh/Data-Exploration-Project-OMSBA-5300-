@@ -1,0 +1,152 @@
+---
+title: "Did the College Scorecard shift student interest toward high-earning colleges?"
+format:
+  html:
+    toc: true
+    number-sections: true
+    code-fold: show
+execute:
+  echo: true
+  message: false
+  warning: false
+---
+
+```{r setup}
+# Same Library Setup as Before
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(lubridate)
+  library(janitor)
+  library(fixest)
+  library(broom)
+})
+
+# Make folder the WD (so we dont reference absolute filepath)
+set_wd_to_doc <- function() {
+  wd <- tryCatch({
+    if (requireNamespace("rstudioapi", quietly = TRUE) &&
+        rstudioapi::isAvailable()) {
+      p <- rstudioapi::getActiveDocumentContext()$path
+      if (nzchar(p)) return(dirname(p))
+    }
+    # Renders WD, got this line from Github
+    args <- commandArgs(trailingOnly = FALSE)
+    file_arg <- grep("^--file=", args, value = TRUE)
+    if (length(file_arg)) return(dirname(normalizePath(sub("^--file=", "", file_arg[1]))))
+    getwd()
+  }, error = function(e) getwd())
+  setwd(wd); message("WD: ", getwd())
+}
+set_wd_to_doc()
+
+# Path finder so we can automatically locate files
+resolve_path <- function(preferred, filename) {
+  if (!is.null(preferred) && file.exists(preferred)) return(preferred)
+  candidates <- c(
+    file.path("..", filename),
+    file.path("..", "data", filename),
+    file.path("..", "data", "processed", filename),
+    file.path(".", filename)
+  )
+  found <- candidates[file.exists(candidates)]
+  if (length(found) >= 1) return(found[[1]])
+  hits <- list.files("..", pattern = paste0("^", filename, "$"),
+                     recursive = TRUE, full.names = TRUE)
+  if (length(hits) >= 1) return(hits[[1]])
+  stop("Could not find ", filename, " from WD ", getwd(),
+       ". Checked: ", paste(candidates, collapse=" | "))
+}
+
+merged_path <- resolve_path("../merged_analysis.csv", "merged_analysis.csv")
+trends_path <- resolve_path("../trends_clean.csv", "trends_clean.csv")
+
+merged <- readr::read_csv(merged_path, show_col_types = FALSE) %>% clean_names()
+trends_clean <- readr::read_csv(trends_path, show_col_types = FALSE) %>% clean_names()
+
+# Basic checks
+needed_cols <- c("schname","week","trend_index_std","n_keywords",
+                 "unitid","instnm","earnings","post","high_earnings")
+missing <- setdiff(needed_cols, names(merged))
+if (length(missing)) stop("merged_analysis.csv missing: ", paste(missing, collapse=", "))
+
+# Prep for modeling & plotting
+merged <- merged %>%
+  mutate(group_lab = if_else(high_earnings == 1L, "High earnings", "Low earnings"),
+         week = as.Date(week))
+
+scorecard_date <- as.Date("2015-09-12")
+
+# DiD Regression
+did_fit <- feols(
+  trend_index_std ~ post * high_earnings | unitid + week,
+  data = merged, cluster = "unitid"
+)
+
+coefs  <- tidy(did_fit)
+introw <- coefs %>% dplyr::filter(term %in% c("post:high_earnings","high_earnings:post"))
+stopifnot(nrow(introw) == 1)
+att_est <- as.numeric(introw$estimate)
+att_se  <- as.numeric(introw$std.error)
+term_nm <- as.character(introw$term)
+
+# Weekly Average Plot
+plot_df <- merged %>%
+  group_by(week, group_lab) %>%
+  summarise(avg_trend = mean(trend_index_std, na.rm = TRUE), .groups = "drop")
+
+# Output folder creation
+out_dir <- "./outputs"
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+```
+
+**Research Question:** The College Scorecard was released at the start of September 2015. Among colleges that predominantly grant bachelor’s degrees, did the release of the Scorecard shift student interest to high-earnings colleges relative to low-earnings ones (as proxied by Google searches for keywords associated with those colleges)?
+
+**Why Are We Using the Analysis We Are?** Typically, we use DiD because initially the information shock of the scorecard affected the race between high and low earning schools. We are going to compare before and after for both high and low earning and then take the difference of those differences If there is a bigger bump in the high earning schools, then that means the scorecard made students more interested in those schools.
+
+**Explaining the Process:** We looked at weekly Google search interest for each college and put everything on the same scale by standardizing it (measured in standard deviations). We split colleges into two groups: “high-earning” colleges, where graduates earn at or above the median ten years after graduation, and “low-earning” colleges, where graduates earn below the median. To measure the impact of the College Scorecard release on September 12, 2015, we marked weeks after that date as “post = 1” and weeks before as “post = 0.” We also cleaned up the data by removing schools with names that matched to more than one ID number, since that would cause confusion. Finally, to make the comparison fair, we included controls: we compare each college to itself over time (college fixed effects), and we account for national patterns in each week (week fixed effects). We also cluster the standard errors by college to make sure our results aren’t thrown off by repeats from the same schools.
+
+```{r}
+summary(did_fit)
+```
+
+**Results Interpretation:** The introduction of the College Scorecard decreased search activity on Google Trends for colleges with high-earning graduates by 1.19 × 10⁻¹⁹ standardized units relative to what it did for colleges with low-earning graduates, with a standard error of 7.77 × 10⁻¹⁷. This result comes from the post:high_earnings coefficient in my regression.
+
+**Data Visualization:** The figure below plots weekly averages (standardized units) for high- vs low-earning colleges. The dashed line marks the Scorecard release date.
+
+```{r}
+# Remove NA group before plotting
+plot_df_clean <- plot_df %>%
+  filter(!is.na(group_lab))
+
+# Hard code so it is easy to read (got color codes from online)
+p <- ggplot(plot_df_clean, aes(week, avg_trend, color = group_lab)) +
+  geom_line(linewidth = 0.9, alpha = 0.95) +
+  geom_point(size = 2.3, alpha = 0.95, shape = 21, fill = "white", stroke = 0.9) +
+  geom_vline(xintercept = as.numeric(scorecard_date), 
+             linetype = "dashed", color = "black") +
+  annotate("text", x = scorecard_date, y = max(plot_df_clean$avg_trend, na.rm = TRUE),
+           label = "Scorecard Launch", vjust = -0.5, hjust = 0, size = 4, angle = 90) +
+  scale_color_manual(values = c("High earnings"="#1b9e77","Low earnings"="#d95f02")) +
+  labs(title = "Google Search Interest for Colleges (Standardized Index)",
+       subtitle = "Dashed line = College Scorecard release (Sept 12, 2015)",
+       x = "Week", y = "Average standardized Trends index", color = "Earnings Group") +
+  theme_classic(base_size = 14) +
+  theme(
+    legend.position = "top",
+    plot.background  = element_rect(fill = "white", color = NA),
+    panel.background = element_rect(fill = "white", color = NA),
+    panel.grid = element_blank()
+  )
+p
+
+# Save plot
+ggsave(file.path(out_dir, "weekly_trends_by_earnings.png"),
+       plot = p, width = 9, height = 5, dpi = 300, bg = "white")
+
+```
+
+**How the analysis answers the research question:** Our research question asked whether the public release of the College Scorecard in September 2015 shifted student interest toward high-earning colleges. To test this, we used a difference-in-differences (DiD) approach: we compared search interest for high-earning versus low-earning colleges before and after the Scorecard launch. By including fixed effects (which compares each school to itself over time) and fixed effects (which capture general nationwide trends), we isolated the effect of the Scorecard announcement vs other factors that might drive Google search behavior. The black dashed line in the figure marks the release date, and the regression coefficient on the post high-earnings interaction is our estimate of the Scorecard’s impact numerically.
+
+**What the results show:** Both the regression output and the graph point to the same conclusion: there is no meaningful effect of the Scorecard launch on search frequency for high-earning schools. The interaction coefficient is essentially zero, with a very high p-value (close to 1.0), meaning the data dosn't provide evidence that search activity changed in favor of high-earning colleges after the Scorecard’s release. Visually, the two trend lines remain roughly parallel before and after September 2015, rather than diverging that suggests a real treatment effect.
+
+**Real-world interpretation:** In real-world terms, our results suggest that the College Scorecard release did not noticeably change how much students searched for high-earning versus low-earning colleges on Google. Even though the Scorecard made new information about graduate earnings publicly available, that information shock does not appear to have shifted online interest toward schools with better earnings outcomes. This implies that providing students with earnings data alone may not be enough to influence their initial information-seeking behavior. Other factors—such as college reputation, location, cost, or marketing—likely continued to play a larger role in shaping student search activity.
